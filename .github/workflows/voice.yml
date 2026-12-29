@@ -1,0 +1,78 @@
+name: voice
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: maskgit decode steps
+        required: false
+        default: "24"
+      shards:
+        description: json array of shard numbers
+        required: false
+        default: "[0,1,2,3,4,5,6,7,8,9]"
+      max_lines:
+        description: max lessons this run (across all shards)
+        required: false
+        default: "200"
+jobs:
+  tts:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: engine
+        run: |
+          set -e
+          url=$(curl -s https://api.github.com/repos/debpalash/VoiceStudio/releases/latest | jq -r '.assets[].browser_download_url' | grep 'linux-x64.AppImage$')
+          curl -sSL -o vs.AppImage "$url"
+          chmod +x vs.AppImage
+          ./vs.AppImage --appimage-extract >/dev/null
+          echo "BIN=$PWD/squashfs-root/resources/bin" >> "$GITHUB_ENV"
+      - name: weights
+        run: |
+          set -e
+          R=361609388ae572a820d085185bbbe2a2aac4b30e
+          mkdir -p m
+          curl -sSL -o m/base.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-base-Q8_0.gguf"
+          curl -sSL -o m/codec.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-tokenizer-Q8_0.gguf"
+          ls -l m
+      - name: reference
+        env:
+          REF_WAV_B64: ${{ secrets.REF_WAV_B64 }}
+        run: |
+          set -e
+          echo "$REF_WAV_B64" | base64 -d > ref.opus
+          ffmpeg -v error -y -i ref.opus -ar 24000 -ac 1 ref.wav
+          pip install -q faster-whisper
+          python3 - > ref.txt <<'PY'
+          from faster_whisper import WhisperModel
+          m = WhisperModel("medium", device="cpu", compute_type="int8")
+          segs, _ = m.transcribe("ref.wav", language="ar", beam_size=5)
+          print(" ".join(s.text.strip() for s in segs).strip())
+          PY
+          cat ref.txt
+      - name: synth shard
+        run: |
+          set -e
+          mkdir -p out
+          awk -v s="${{ matrix.shard }}" -v n="${{ strategy.job-total }}" 'NR % n == s' lessons.txt > mine.txt
+          echo "shard ${{ matrix.shard }}: $(wc -l < mine.txt) lines"
+          n=0
+          start=$(date +%s)
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            n=$((n+1))
+            printf '%s\n' "$line" > in.txt
+            LD_LIBRARY_PATH="$BIN" "$BIN/omnivoice-tts-linux-x86_64" --model m/base.gguf --codec m/codec.gguf --lang ar --steps "${{ inputs.steps }}" --ref-wav ref.wav --ref-text ref.txt -o "out/${{ matrix.shard }}_$n.wav" < in.txt
+            echo "done ${{ matrix.shard }}_$n"
+          done < mine.txt
+          echo "shard ${{ matrix.shard }}: $(ls out | wc -l) files in $(( $(date +%s) - start ))s"
+          du -sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voice-shard-${{ matrix.shard }}
+          path: out/
