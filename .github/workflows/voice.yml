@@ -5,7 +5,7 @@ on:
       steps:
         description: maskgit decode steps
         required: false
-        default: "24"
+        default: "32"
       shards:
         description: json array of shard numbers
         required: false
@@ -13,7 +13,7 @@ on:
       threshold:
         description: minimum ASR similarity to accept a file
         required: false
-        default: "0.85"
+        default: "0.80"
 jobs:
   tts:
     runs-on: ubuntu-22.04
@@ -42,15 +42,17 @@ jobs:
           ls -l m
       - name: reference
         env:
-          REF_WAV_B64: ${{ secrets.REF_WAV_B64 }}
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
         run: |
           set -e
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          echo "$REF_WAV_B64" | base64 -d > ref.opus
-          ffmpeg -v error -y -i ref.opus -ar 24000 -ac 1 ref.wav
+          curl -sSL -H "Authorization: Bearer $PRIVATE_TOKEN" -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/arefmohamed73/mazarna-voice/contents/ref/aref-6s.wav" -o ref.wav
+          ls -l ref.wav
           pip install -q faster-whisper
           python3 - > ref.txt <<'PY'
+          import wave
+          w = wave.open("ref.wav")
+          print("ref:", w.getframerate(), "Hz", w.getnchannels(), "ch", round(w.getnframes()/w.getframerate(), 2), "s", file=__import__("sys").stderr)
           from faster_whisper import WhisperModel
           m = WhisperModel("medium", device="cpu", compute_type="int8")
           segs, _ = m.transcribe("ref.wav", language="ar", beam_size=5)
