@@ -9,11 +9,11 @@ on:
       shards:
         description: json array of shard numbers
         required: false
-        default: "[0,1,2,3,4,5,6,7,8,9]"
-      max_lines:
-        description: max lessons this run
+        default: "[0,1,2,3,4,5,6,7]"
+      threshold:
+        description: minimum ASR similarity to accept a file
         required: false
-        default: "200"
+        default: "0.85"
 jobs:
   tts:
     runs-on: ubuntu-22.04
@@ -57,23 +57,56 @@ jobs:
           print(" ".join(s.text.strip() for s in segs).strip())
           PY
           cat ref.txt
-      - name: synth shard
+      - name: synth with asr gate
+        env:
+          STEPS: ${{ inputs.steps }}
+          SHARD: ${{ matrix.shard }}
+          TOTAL: ${{ strategy.job-total }}
+          THRESHOLD: ${{ inputs.threshold }}
         run: |
           set -e
-          mkdir -p out
-          awk -v s="${{ matrix.shard }}" -v n="${{ strategy.job-total }}" 'NR % n == s' lessons.txt > mine.txt
-          echo "shard ${{ matrix.shard }}: $(wc -l < mine.txt) lines"
-          n=0
-          start=$(date +%s)
-          while IFS= read -r line || [ -n "$line" ]; do
-            [ -z "$line" ] && continue
-            n=$((n+1))
-            printf '%s\n' "$line" > in.txt
-            LD_LIBRARY_PATH="$BIN" "$BIN/omnivoice-tts-linux-x86_64" --model m/base.gguf --codec m/codec.gguf --lang ar --steps "${{ inputs.steps }}" --ref-wav ref.wav --ref-text ref.txt -o "out/${{ matrix.shard }}_$n.wav" < in.txt
-            echo "done ${{ matrix.shard }}_$n"
-          done < mine.txt
-          echo "shard ${{ matrix.shard }}: $(ls out | wc -l) files in $(( $(date +%s) - start ))s"
-          du -sh out
+          python3 - <<'PY'
+          import difflib, glob, os, re, subprocess
+          from faster_whisper import WhisperModel
+
+          steps = os.environ["STEPS"]
+          shard = int(os.environ["SHARD"])
+          total = int(os.environ["TOTAL"])
+          threshold = float(os.environ["THRESHOLD"])
+          bindir = os.environ["BIN"]
+          binary = bindir + "/omnivoice-tts-linux-x86_64"
+
+          lines = [l.strip() for l in open("lessons.txt", encoding="utf-8") if l.strip()]
+          mine = [l for i, l in enumerate(lines) if i % total == shard]
+          asr = WhisperModel("small", device="cpu", compute_type="int8")
+          os.makedirs("out", exist_ok=True)
+          os.makedirs("rejected", exist_ok=True)
+
+          def norm(s):
+              s = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", s)
+              s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
+              return re.sub(r"\s+", " ", s).strip()
+
+          env = dict(os.environ, LD_LIBRARY_PATH=bindir)
+          for i, line in enumerate(mine, 1):
+              accepted = False
+              out = "out/%d_%d.wav" % (shard, i)
+              for attempt, seed in enumerate([1, 7], 1):
+                  subprocess.run([binary, "--model", "m/base.gguf", "--codec", "m/codec.gguf", "--lang", "ar",
+                                  "--steps", steps, "--seed", str(seed), "--ref-wav", "ref.wav",
+                                  "--ref-text", "ref.txt", "-o", out],
+                                 input=line.encode(), env=env, check=True)
+                  segs, _ = asr.transcribe(out, language="ar", beam_size=5)
+                  heard = " ".join(s.text.strip() for s in segs)
+                  ratio = difflib.SequenceMatcher(None, norm(line), norm(heard)).ratio()
+                  print("%d_%d attempt%d sim=%.2f heard=%s" % (shard, i, attempt, ratio, heard), flush=True)
+                  if ratio >= threshold:
+                      accepted = True
+                      break
+              if not accepted:
+                  os.replace(out, "rejected/%d_%d.wav" % (shard, i))
+          print("kept %d rejected %d" % (len(glob.glob("out/*.wav")), len(glob.glob("rejected/*.wav"))), flush=True)
+          PY
       - name: upload to private repo
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
@@ -85,9 +118,9 @@ jobs:
           R = "arefmohamed73/mazarna-voice"
           run = os.environ["GITHUB_RUN_ID"]
           for p in sorted(glob.glob("out/*.wav")):
-              name = f"audio/{run}/{os.path.basename(p)}"
-              body = json.dumps({"message": f"add {name}", "content": base64.b64encode(open(p, "rb").read()).decode()}).encode()
-              req = urllib.request.Request(f"https://api.github.com/repos/{R}/contents/{name}", data=body, method="PUT",
-                  headers={"Authorization": f"Bearer {T}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+              name = "audio/%s/%s" % (run, os.path.basename(p))
+              body = json.dumps({"message": "add " + name, "content": base64.b64encode(open(p, "rb").read()).decode()}).encode()
+              req = urllib.request.Request("https://api.github.com/repos/%s/contents/%s" % (R, name), data=body, method="PUT",
+                  headers={"Authorization": "Bearer " + T, "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
               print(name, urllib.request.urlopen(req).status)
           PY
