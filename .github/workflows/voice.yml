@@ -11,7 +11,7 @@ on:
         required: false
         default: "[0,1,2,3,4,5,6,7,8,9]"
       max_lines:
-        description: max lessons this run (across all shards)
+        description: max lessons this run
         required: false
         default: "200"
 jobs:
@@ -45,6 +45,8 @@ jobs:
           REF_WAV_B64: ${{ secrets.REF_WAV_B64 }}
         run: |
           set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
           echo "$REF_WAV_B64" | base64 -d > ref.opus
           ffmpeg -v error -y -i ref.opus -ar 24000 -ac 1 ref.wav
           pip install -q faster-whisper
@@ -72,7 +74,20 @@ jobs:
           done < mine.txt
           echo "shard ${{ matrix.shard }}: $(ls out | wc -l) files in $(( $(date +%s) - start ))s"
           du -sh out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: voice-shard-${{ matrix.shard }}
-          path: out/
+      - name: upload to private repo
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import base64, glob, json, os, urllib.request
+          T = os.environ["PRIVATE_TOKEN"]
+          R = "arefmohamed73/mazarna-voice"
+          run = os.environ["GITHUB_RUN_ID"]
+          for p in sorted(glob.glob("out/*.wav")):
+              name = f"audio/{run}/{os.path.basename(p)}"
+              body = json.dumps({"message": f"add {name}", "content": base64.b64encode(open(p, "rb").read()).decode()}).encode()
+              req = urllib.request.Request(f"https://api.github.com/repos/{R}/contents/{name}", data=body, method="PUT",
+                  headers={"Authorization": f"Bearer {T}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+              print(name, urllib.request.urlopen(req).status)
+          PY
