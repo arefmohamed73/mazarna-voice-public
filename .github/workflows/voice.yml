@@ -9,11 +9,19 @@ on:
       shards:
         description: json array of shard numbers
         required: false
-        default: "[0,1,2,3,4,5,6,7]"
+        default: "[0,1,2]"
+      instruct:
+        description: voice design instruct
+        required: false
+        default: "male, very low pitch, middle-aged"
+      semitones:
+        description: pitch lowering after generation
+        required: false
+        default: "2"
       threshold:
         description: minimum ASR similarity to accept a file
         required: false
-        default: "0.80"
+        default: "0.90"
 jobs:
   tts:
     runs-on: ubuntu-22.04
@@ -24,6 +32,11 @@ jobs:
         shard: ${{ fromJSON(inputs.shards) }}
     steps:
       - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
       - name: engine
         run: |
           set -e
@@ -40,74 +53,75 @@ jobs:
           curl -sSL -o m/base.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-base-Q8_0.gguf"
           curl -sSL -o m/codec.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-tokenizer-Q8_0.gguf"
           ls -l m
-      - name: reference
-        env:
-          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
-        run: |
-          set -e
-          curl -sSL -H "Authorization: Bearer $PRIVATE_TOKEN" -H "Accept: application/vnd.github.raw" \
-            "https://api.github.com/repos/arefmohamed73/mazarna-voice/contents/ref/aref-6s.wav" -o ref.wav
-          ls -l ref.wav
-          pip install -q faster-whisper
-          python3 - > ref.txt <<'PY'
-          import wave
-          w = wave.open("ref.wav")
-          print("ref:", w.getframerate(), "Hz", w.getnchannels(), "ch", round(w.getnframes()/w.getframerate(), 2), "s", file=__import__("sys").stderr)
-          from faster_whisper import WhisperModel
-          m = WhisperModel("medium", device="cpu", compute_type="int8")
-          segs, _ = m.transcribe("ref.wav", language="ar", beam_size=5)
-          print(" ".join(s.text.strip() for s in segs).strip())
-          PY
-          cat ref.txt
-      - name: synth with asr gate
+      - name: synth with gate
         env:
           STEPS: ${{ inputs.steps }}
           SHARD: ${{ matrix.shard }}
           TOTAL: ${{ strategy.job-total }}
           THRESHOLD: ${{ inputs.threshold }}
+          INSTRUCT: ${{ inputs.instruct }}
+          SEMITONES: ${{ inputs.semitones }}
         run: |
           set -e
+          pip install -q faster-whisper
           python3 - <<'PY'
-          import difflib, glob, os, re, subprocess
+          import difflib, glob, json, os, re, subprocess
           from faster_whisper import WhisperModel
 
           steps = os.environ["STEPS"]
           shard = int(os.environ["SHARD"])
           total = int(os.environ["TOTAL"])
           threshold = float(os.environ["THRESHOLD"])
+          instruct = os.environ["INSTRUCT"]
+          semis = float(os.environ["SEMITONES"])
           bindir = os.environ["BIN"]
           binary = bindir + "/omnivoice-tts-linux-x86_64"
 
+          DIACRITICS = re.compile(r"[\u064B-\u0652\u0670\u0640]")
           lines = [l.strip() for l in open("lessons.txt", encoding="utf-8") if l.strip()]
-          mine = [l for i, l in enumerate(lines) if i % total == shard]
+          mine = [(i, l) for i, l in enumerate(lines, 1) if (i - 1) % total == shard]
           asr = WhisperModel("small", device="cpu", compute_type="int8")
           os.makedirs("out", exist_ok=True)
           os.makedirs("rejected", exist_ok=True)
+          manifest = []
 
           def norm(s):
-              s = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", s)
+              s = DIACRITICS.sub("", s)
               s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
               return re.sub(r"\s+", " ", s).strip()
 
           env = dict(os.environ, LD_LIBRARY_PATH=bindir)
-          for i, line in enumerate(mine, 1):
+          for idx, display in mine:
+              plain = re.sub(r"\s+", " ", DIACRITICS.sub("", display)).strip()
               accepted = False
-              out = "out/%d_%d.wav" % (shard, i)
               for attempt, seed in enumerate([1, 7], 1):
+                  raw = "out/%d_%d_raw.wav" % (shard, idx)
+                  final = "out/%d_%d.wav" % (shard, idx)
                   subprocess.run([binary, "--model", "m/base.gguf", "--codec", "m/codec.gguf", "--lang", "ar",
-                                  "--steps", steps, "--seed", str(seed), "--ref-wav", "ref.wav",
-                                  "--ref-text", "ref.txt", "-o", out],
-                                 input=line.encode(), env=env, check=True)
-                  segs, _ = asr.transcribe(out, language="ar", beam_size=5)
+                                  "--steps", steps, "--seed", str(seed), "--instruct", instruct, "-o", raw],
+                                 input=plain.encode(), env=env, check=True)
+                  if semis:
+                      f = 2 ** (-semis / 12)
+                      sr = int(round(24000 * f))
+                      subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", raw, "-filter:a",
+                                      "asetrate=%d,aresample=24000,atempo=%.5f" % (sr, 1 / f),
+                                      "-ar", "24000", "-ac", "1", final], check=True)
+                      os.remove(raw)
+                  else:
+                      os.replace(raw, final)
+                  segs, _ = asr.transcribe(final, language="ar", beam_size=5)
                   heard = " ".join(s.text.strip() for s in segs)
-                  ratio = difflib.SequenceMatcher(None, norm(line), norm(heard)).ratio()
-                  print("%d_%d attempt%d sim=%.2f heard=%s" % (shard, i, attempt, ratio, heard), flush=True)
+                  ratio = difflib.SequenceMatcher(None, norm(plain), norm(heard)).ratio()
+                  print("lesson %d attempt %d sim=%.2f heard=%s" % (idx, attempt, ratio, heard), flush=True)
                   if ratio >= threshold:
                       accepted = True
                       break
-              if not accepted:
-                  os.replace(out, "rejected/%d_%d.wav" % (shard, i))
-          print("kept %d rejected %d" % (len(glob.glob("out/*.wav")), len(glob.glob("rejected/*.wav"))), flush=True)
+              if accepted:
+                  manifest.append({"file": os.path.basename(final), "display": display, "fed": plain})
+              else:
+                  os.replace(final, "rejected/%d_%d.wav" % (shard, idx))
+          json.dump(manifest, open("out/manifest_%d.json" % shard, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+          print("kept %d rejected %d" % (len(manifest), len(glob.glob("rejected/*.wav"))), flush=True)
           PY
       - name: upload to private repo
         env:
@@ -119,7 +133,7 @@ jobs:
           T = os.environ["PRIVATE_TOKEN"]
           R = "arefmohamed73/mazarna-voice"
           run = os.environ["GITHUB_RUN_ID"]
-          for p in sorted(glob.glob("out/*.wav")):
+          for p in sorted(glob.glob("out/*")):
               name = "audio/%s/%s" % (run, os.path.basename(p))
               body = json.dumps({"message": "add " + name, "content": base64.b64encode(open(p, "rb").read()).decode()}).encode()
               req = urllib.request.Request("https://api.github.com/repos/%s/contents/%s" % (R, name), data=body, method="PUT",
