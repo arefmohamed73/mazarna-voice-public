@@ -19,9 +19,9 @@ on:
         required: false
         default: "2"
       threshold:
-        description: minimum ASR similarity to accept a file
+        description: minimum word-level similarity to accept a file
         required: false
-        default: "0.90"
+        default: "0.95"
 jobs:
   tts:
     runs-on: ubuntu-22.04
@@ -36,7 +36,6 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          ffmpeg -version | head -1
       - name: engine
         run: |
           set -e
@@ -52,7 +51,6 @@ jobs:
           mkdir -p m
           curl -sSL -o m/base.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-base-Q8_0.gguf"
           curl -sSL -o m/codec.gguf "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/$R/omnivoice-tokenizer-Q8_0.gguf"
-          ls -l m
       - name: synth with gate
         env:
           STEPS: ${{ inputs.steps }}
@@ -85,16 +83,16 @@ jobs:
           os.makedirs("rejected", exist_ok=True)
           manifest = []
 
-          def norm(s):
+          def words(s):
               s = DIACRITICS.sub("", s)
               s = re.sub(r"[^\u0621-\u064A\s]", " ", s)
-              return re.sub(r"\s+", " ", s).strip()
+              return re.sub(r"\s+", " ", s).strip().split()
 
           env = dict(os.environ, LD_LIBRARY_PATH=bindir)
           for idx, display in mine:
               plain = re.sub(r"\s+", " ", DIACRITICS.sub("", display)).strip()
               accepted = False
-              for attempt, seed in enumerate([1, 7], 1):
+              for attempt, seed in enumerate([1, 7, 13], 1):
                   raw = "out/%d_%d_raw.wav" % (shard, idx)
                   final = "out/%d_%d.wav" % (shard, idx)
                   subprocess.run([binary, "--model", "m/base.gguf", "--codec", "m/codec.gguf", "--lang", "ar",
@@ -111,8 +109,8 @@ jobs:
                       os.replace(raw, final)
                   segs, _ = asr.transcribe(final, language="ar", beam_size=5)
                   heard = " ".join(s.text.strip() for s in segs)
-                  ratio = difflib.SequenceMatcher(None, norm(plain), norm(heard)).ratio()
-                  print("lesson %d attempt %d sim=%.2f heard=%s" % (idx, attempt, ratio, heard), flush=True)
+                  ratio = difflib.SequenceMatcher(None, words(plain), words(heard)).ratio()
+                  print("lesson %d attempt %d word_sim=%.2f heard=%s" % (idx, attempt, ratio, heard), flush=True)
                   if ratio >= threshold:
                       accepted = True
                       break
